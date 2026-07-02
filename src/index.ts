@@ -35,9 +35,9 @@ const WORK_DIR: string = WORK_DIR_ENV;
 try {
   if (!fs.existsSync(WORK_DIR)) {
     fs.mkdirSync(WORK_DIR, { recursive: true });
-    console.log(`✅ 工作目录已创建: ${WORK_DIR}`);
+    console.error(`✅ 工作目录已创建: ${WORK_DIR}`);
   } else {
-    console.log(`✅ 使用工作目录: ${WORK_DIR}`);
+    console.error(`✅ 使用工作目录: ${WORK_DIR}`);
   }
 } catch (error) {
   console.error(`❌ 无法创建或访问工作目录 ${WORK_DIR}:`, error);
@@ -65,7 +65,7 @@ const arxivClient = new ArXivClient({});
 const server = new Server(
   {
     name: "arxiv-mcp-server",
-    version: "1.1.6",
+    version: "1.1.7",
   },
   {
     capabilities: {
@@ -130,11 +130,11 @@ async function downloadArxivPdf(input: string): Promise<string> {
     const pdfPath = path.join(WORK_DIR, `${cleanArxivId}.pdf`);
     
     if (fs.existsSync(pdfPath)) {
-      console.log(`PDF 文件已存在: ${pdfPath}`);
+      console.error(`PDF 文件已存在: ${pdfPath}`);
       return pdfPath;
     }
 
-    console.log(`正在下载 PDF: ${pdfUrl}`);
+    console.error(`正在下载 PDF: ${pdfUrl}`);
 
     const response = await axios({
       method: 'GET',
@@ -151,7 +151,7 @@ async function downloadArxivPdf(input: string): Promise<string> {
 
     return new Promise<string>((resolve, reject) => {
       writer.on('finish', () => {
-        console.log(`PDF 下载完成: ${pdfPath}`);
+        console.error(`PDF 下载完成: ${pdfPath}`);
         resolve(pdfPath);
       });
       writer.on('error', (error) => {
@@ -168,6 +168,17 @@ async function downloadArxivPdf(input: string): Promise<string> {
   }
 }
 
+// LLM 输入长度上限（字符数），超出部分截断，避免超过模型上下文窗口导致 API 400 报错
+const MAX_LLM_INPUT_CHARS = parseInt(process.env.MAX_LLM_INPUT_CHARS || "80000", 10);
+
+function truncateForLLM(text: string): string {
+  if (text.length <= MAX_LLM_INPUT_CHARS) {
+    return text;
+  }
+  console.error(`⚠️ 输入过长 (${text.length} 字符)，截断至 ${MAX_LLM_INPUT_CHARS} 字符`);
+  return text.slice(0, MAX_LLM_INPUT_CHARS) + "\n\n[内容过长，已截断]";
+}
+
 // 工具函数：使用 AI 模型
 async function callSiliconFlowAPI(prompt: string, systemPrompt?: string): Promise<string> {
   try {
@@ -178,7 +189,7 @@ async function callSiliconFlowAPI(prompt: string, systemPrompt?: string): Promis
     messages.push({ role: "user", content: prompt });
 
     const response = await axios.post(SILICONFLOW_API_URL, {
-      model: "Qwen/Qwen3-8B", // 可选 deepseek-ai/DeepSeek-V3
+      model: process.env.SILICONFLOW_MODEL || "Qwen/Qwen3-8B", // 可选 deepseek-ai/DeepSeek-V3
       messages: messages,
       stream: false,
       max_tokens: 8192,
@@ -188,12 +199,22 @@ async function callSiliconFlowAPI(prompt: string, systemPrompt?: string): Promis
       headers: {
         "Authorization": `Bearer ${SILICONFLOW_API_KEY}`,
         "Content-Type": "application/json"
-      }
+      },
+      timeout: 300000 // LLM 长文生成可能需要数分钟，但不能无限等待
     });
 
-    return response.data.choices[0].message.content;
+    const content = response.data?.choices?.[0]?.message?.content;
+    if (!content) {
+      throw new Error(`API 返回内容为空: ${JSON.stringify(response.data).slice(0, 500)}`);
+    }
+    return content;
   } catch (error) {
     console.error("调用 SiliconFlow API 时出错:", error);
+    // axios 错误只带 "Request failed with status code xxx"，把 API 的真实报错带出来
+    if (axios.isAxiosError(error) && error.response) {
+      const detail = JSON.stringify(error.response.data).slice(0, 500);
+      throw new Error(`AI 调用失败 (HTTP ${error.response.status}): ${detail}`);
+    }
     throw new Error(`AI 调用失败: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
@@ -227,7 +248,7 @@ async function parsePdfToText(pdfPath: string, arxivId: string, paperInfo?: any)
     const textPath = path.join(WORK_DIR, `${cleanArxivId}_text.txt`);
 
     if (fs.existsSync(textPath)) {
-      console.log(`文本文件已存在: ${textPath}`);
+      console.error(`文本文件已存在: ${textPath}`);
       return fs.readFileSync(textPath, 'utf-8');
     }
 
@@ -252,7 +273,7 @@ async function parsePdfToText(pdfPath: string, arxivId: string, paperInfo?: any)
     outputContent += pdfText;
 
     fs.writeFileSync(textPath, outputContent, 'utf-8');
-    console.log(`文本文件已保存: ${textPath}`);
+    console.error(`文本文件已保存: ${textPath}`);
 
     return outputContent;
   } catch (error) {
@@ -282,7 +303,7 @@ async function convertToWechatArticle(textContent: string, arxivId: string): Pro
 
     const prompt = `请将以下论文解读内容转换为微信公众号文章格式：
 
-${textContent}
+${truncateForLLM(textContent)}
 
 请保持 Markdown 格式，但要适合微信公众号的阅读习惯，包括：
 - 吸引人的标题
@@ -327,7 +348,7 @@ async function parsePdfToMarkdown(pdfPath: string, arxivId: string, paperInfo?: 
       meta += `发布日期: ${paperInfo.published}\n\n`;
     }
 
-    const prompt = `请将以下论文内容翻译为中文并输出为 Markdown：\n\n${meta}${pdfText}`;
+    const prompt = `请将以下论文内容翻译为中文并输出为 Markdown：\n\n${truncateForLLM(meta + pdfText)}`;
 
     const markdown = await callSiliconFlowAPI(prompt, systemPrompt);
 
@@ -658,10 +679,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 });
 
 // 启动服务器
-console.log("启动 ArXiv MCP Server...");
-console.log(`✅ 工作目录已设置: ${WORK_DIR}`);
+console.error("启动 ArXiv MCP Server...");
+console.error(`✅ 工作目录已设置: ${WORK_DIR}`);
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
 
-console.log("🚀 ArXiv MCP Server 已启动，等待连接...");
+console.error("🚀 ArXiv MCP Server 已启动，等待连接...");
